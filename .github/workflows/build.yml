@@ -1,19 +1,18 @@
-name: Build AchieveHub Release
+name: Build AchieveHub Release APK
 
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build optimized release APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,87 +23,94 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle 8.9
+      # Keep the same debug signing certificate between GitHub runner jobs.
+      # This cache is not the original certificate from any earlier APK.
+      - name: Restore stable debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: achievehub-debug-signing-key-v1
+
+      - name: Set up Gradle with dependency cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+          cache-read-only: false
 
-      - name: Install Android SDK packages
+      - name: Prepare Android SDK
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "Android sdkmanager was not found at: $SDKMANAGER"
-            find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null || true
-            exit 1
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          else
+            echo "sdkmanager unavailable; checking preinstalled SDK packages."
           fi
-          set +o pipefail
-          yes | "$SDKMANAGER" --licenses >/dev/null
-          set -o pipefail
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -d "$SDK_ROOT/platforms/android-35"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
 
-      - name: Find and extract Android project archive
+      - name: Locate and extract Android project
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-
           candidates=(./AchieveHubAndroid-*.zip ./AchieveHub-main-*.zip)
-          if [ "${#candidates[@]}" -eq 0 ]; then
-            echo "No AchieveHub ZIP archive was found in the repository root."
+          if [ ${#candidates[@]} -eq 0 ]; then
+            echo "No AchieveHub project archive found in repository root."
             ls -la
             exit 1
           fi
-
           ARCHIVE="$(printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1)"
-          echo "Selected archive: $ARCHIVE"
           mkdir -p source
           unzip -q "$ARCHIVE" -d source
-
-          NESTED_ARCHIVE="$(find source -type f -name 'AchieveHubAndroid-*.zip' -print | sort -V | tail -n 1 || true)"
-          if [ -n "$NESTED_ARCHIVE" ]; then
-            echo "Extracting nested Android archive: $NESTED_ARCHIVE"
-            mkdir -p source/android_project
-            unzip -q "$NESTED_ARCHIVE" -d source/android_project
+          SETTINGS="$(find source -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
+          if [ -z "$SETTINGS" ]; then
+            INNER="$(find source -type f -name 'AchieveHubAndroid-*.zip' -print | sort -V | tail -n 1 || true)"
+            if [ -n "$INNER" ]; then
+              mkdir -p source/android_project
+              unzip -q "$INNER" -d source/android_project
+            fi
+            SETTINGS="$(find source -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
           fi
-
-          SETTINGS_FILE="$(find source -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: No Gradle settings.gradle(.kts) file was found after extraction."
-            find source -maxdepth 8 -type f | head -200
+          if [ -z "$SETTINGS" ]; then
+            echo "No Gradle settings file found after extracting both archive levels."
+            find source -maxdepth 6 -type f | head -200
             exit 1
           fi
-
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          PROJECT_DIR="$(dirname "$SETTINGS")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Android project directory: $PROJECT_DIR"
-
-          if [ -f "$PROJECT_DIR/gradlew" ]; then
-            chmod +x "$PROJECT_DIR/gradlew"
-            echo "GRADLE_COMMAND=./gradlew" >> "$GITHUB_ENV"
-          else
-            echo "GRADLE_COMMAND=gradle" >> "$GITHUB_ENV"
-          fi
+          echo "Project directory: $PROJECT_DIR"
 
       - name: Build release APK
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$HOME/.android"
           cd "$PROJECT_DIR"
-          $GRADLE_COMMAND --no-daemon --stacktrace assembleRelease
+          gradle --no-daemon --stacktrace assembleRelease
+
+      - name: Verify APK and signing certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk/release" -type f -name '*.apk' -print -quit)"
+          test -n "$APK"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          ls -lh "$APK"
 
       - name: Upload release APK
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AchieveHub-release-apk
-          path: |
-            source/**/build/outputs/apk/release/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build reports if build fails
+      - name: Upload reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -114,3 +120,4 @@ jobs:
             source/**/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 7
+          
