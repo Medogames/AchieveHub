@@ -1,66 +1,78 @@
-name: Build optimized release APK
+name: Build AchieveHub Release
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - 'AchieveHubAndroid-*.zip'
-      - '.github/workflows/build.yml'
+    branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build AchieveHub Release
+    name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "Could not find sdkmanager under $SDK_ROOT/cmdline-tools"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "Android sdkmanager was not found at: $SDKMANAGER"
+            find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null || true
             exit 1
           fi
           set +o pipefail
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          yes | "$SDKMANAGER" --licenses >/dev/null
           set -o pipefail
-          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Find and extract Android project archive
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
+
           candidates=(./AchieveHubAndroid-*.zip ./AchieveHub-main-*.zip)
           if [ "${#candidates[@]}" -eq 0 ]; then
-            echo "No AchieveHubAndroid-*.zip found in repository root."
+            echo "No AchieveHub ZIP archive was found in the repository root."
             ls -la
             exit 1
           fi
 
           ARCHIVE="$(printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1)"
-          echo "Selected Android archive: $ARCHIVE"
+          echo "Selected archive: $ARCHIVE"
           mkdir -p source
           unzip -q "$ARCHIVE" -d source
 
+          NESTED_ARCHIVE="$(find source -type f -name 'AchieveHubAndroid-*.zip' -print | sort -V | tail -n 1 || true)"
+          if [ -n "$NESTED_ARCHIVE" ]; then
+            echo "Extracting nested Android archive: $NESTED_ARCHIVE"
+            mkdir -p source/android_project
+            unzip -q "$NESTED_ARCHIVE" -d source/android_project
+          fi
+
           SETTINGS_FILE="$(find source -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "No Gradle settings file was found in $ARCHIVE."
-            find source -maxdepth 6 -type f | head -150
+            echo "ERROR: No Gradle settings.gradle(.kts) file was found after extraction."
+            find source -maxdepth 8 -type f | head -200
             exit 1
           fi
 
@@ -70,34 +82,25 @@ jobs:
 
           if [ -f "$PROJECT_DIR/gradlew" ]; then
             chmod +x "$PROJECT_DIR/gradlew"
-            echo "GRADLE_MODE=wrapper" >> "$GITHUB_ENV"
-            echo "Gradle wrapper found."
+            echo "GRADLE_COMMAND=./gradlew" >> "$GITHUB_ENV"
           else
-            echo "Gradle wrapper is absent. The workflow will use Gradle 8.9 installed by setup-gradle."
-            echo "GRADLE_MODE=installed" >> "$GITHUB_ENV"
+            echo "GRADLE_COMMAND=gradle" >> "$GITHUB_ENV"
           fi
-
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
 
       - name: Build release APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          if [ "$GRADLE_MODE" = "wrapper" ]; then
-            ./gradlew --no-daemon --stacktrace assembleRelease
-          else
-            gradle --no-daemon --stacktrace assembleRelease
-          fi
+          $GRADLE_COMMAND --no-daemon --stacktrace assembleRelease
 
       - name: Upload release APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AchieveHub-release-apk
-          path: source/**/app/build/outputs/apk/release/*.apk
+          path: |
+            source/**/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -107,8 +110,7 @@ jobs:
         with:
           name: AchieveHub-build-reports
           path: |
-            source/**/app/build/reports/
-            source/**/app/build/outputs/logs/
+            source/**/build/reports/
+            source/**/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 7
-          
