@@ -22,11 +22,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # GitHub's ubuntu-latest runner already includes Android command-line tools.
+      # Do not use android-actions/setup-android here: it requests the obsolete
+      # SDK package "tools" and fails before Gradle starts.
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Could not find sdkmanager under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -40,7 +53,7 @@ jobs:
 
       - name: Build debug APK
         working-directory: source/AchieveHubAndroid
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -49,4 +62,15 @@ jobs:
           path: source/AchieveHubAndroid/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload build reports if build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AchieveHub-build-reports
+          path: |
+            source/AchieveHubAndroid/app/build/reports/
+            source/AchieveHubAndroid/app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
           
