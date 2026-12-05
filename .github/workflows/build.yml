@@ -17,7 +17,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -32,7 +32,7 @@ jobs:
             echo "Could not find sdkmanager under $SDK_ROOT/cmdline-tools"
             exit 1
           fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --install \
             "platforms;android-35" \
             "build-tools;35.0.0" \
@@ -43,24 +43,34 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Extract the exact Android project archive
+      - name: Find and extract Android project archive
         shell: bash
         run: |
           set -euo pipefail
-          ARCHIVE="./AchieveHubAndroid-1.4.0.zip"
-          if [ ! -f "$ARCHIVE" ]; then
-            echo "Missing $ARCHIVE in the repository root."
-            echo "Upload the new project ZIP beside the .github folder."
+          shopt -s nullglob
+          candidates=(./AchieveHubAndroid-*.zip)
+          if [ ${#candidates[@]} -eq 0 ]; then
+            echo "No AchieveHubAndroid-*.zip found in repository root."
+            echo "Upload the Android project ZIP beside the .github folder."
+            echo "Root files:"; ls -la
             exit 1
           fi
+          # Select the highest versioned project archive by filename.
+          ARCHIVE="$(printf '%s\\n' "${candidates[@]}" | sort -V | tail -n 1)"
+          echo "Selected Android archive: $ARCHIVE"
           mkdir -p source
           unzip -q "$ARCHIVE" -d source
-          SETTINGS_FILE="$(find source -type f -name settings.gradle.kts -print -quit)"
+          SETTINGS_FILE="$(find source -type f \\( -name settings.gradle.kts -o -name settings.gradle \\) -print -quit)"
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "settings.gradle.kts was not found inside the project archive."
+            echo "No Gradle settings file was found in $ARCHIVE."
+            find source -maxdepth 4 -type f | head -100
             exit 1
           fi
           PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          if [ ! -f "$PROJECT_DIR/gradlew" ] && [ ! -f "$PROJECT_DIR/build.gradle" ] && [ ! -f "$PROJECT_DIR/build.gradle.kts" ]; then
+            echo "Gradle build files were not found beside $SETTINGS_FILE"
+            exit 1
+          fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Android project directory: $PROJECT_DIR"
 
@@ -68,7 +78,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gradle -p "$PROJECT_DIR" assembleRelease --no-daemon --stacktrace
+          if [ -f "$PROJECT_DIR/gradlew" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            "$PROJECT_DIR/gradlew" -p "$PROJECT_DIR" assembleRelease --no-daemon --stacktrace
+          else
+            gradle -p "$PROJECT_DIR" assembleRelease --no-daemon --stacktrace
+          fi
 
       - name: Verify APK signature and output
         shell: bash
