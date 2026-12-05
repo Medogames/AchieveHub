@@ -46,20 +46,47 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Extract Android project ZIP
+      - name: Find and extract Android project ZIP
+        shell: bash
         run: |
-          unzip -q AchieveHubAndroid.zip -d source
-          test -f source/AchieveHubAndroid/settings.gradle.kts
+          set -euo pipefail
+          mkdir -p source
+          ARCHIVE=""
+          # Accept the original filename, the downloaded fixed filename, or
+          # another ZIP name, as long as it contains the Android project.
+          for candidate in ./*.zip; do
+            [ -f "$candidate" ] || continue
+            if unzip -Z1 "$candidate" | grep -Eq '(^|/)AchieveHubAndroid/settings.gradle.kts$'; then
+              ARCHIVE="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ARCHIVE" ]; then
+            echo "No project ZIP found in repository root. Upload the AchieveHubAndroid ZIP to the root of the repository."
+            echo "ZIP files currently in repository root:"
+            find . -maxdepth 1 -type f -iname '*.zip' -printf '%f\n' || true
+            exit 1
+          fi
+          echo "Extracting: $ARCHIVE"
+          unzip -q "$ARCHIVE" -d source
+          SETTINGS_FILE="$(find source -type f -name settings.gradle.kts -print -quit)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "The ZIP was found, but settings.gradle.kts is missing."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project directory: $PROJECT_DIR"
 
       - name: Build debug APK
-        working-directory: source/AchieveHubAndroid
-        run: gradle assembleDebug --no-daemon --stacktrace
+        shell: bash
+        run: gradle -p "$PROJECT_DIR" assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AchieveHub-debug-apk
-          path: source/AchieveHubAndroid/app/build/outputs/apk/debug/*.apk
+          path: source/**/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -69,8 +96,8 @@ jobs:
         with:
           name: AchieveHub-build-reports
           path: |
-            source/AchieveHubAndroid/app/build/reports/
-            source/AchieveHubAndroid/app/build/outputs/logs/
+            source/**/app/build/reports/
+            source/**/app/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 7
           
