@@ -86,7 +86,14 @@ jobs:
 
       - name: Build release APK
         shell: bash
+        env:
+          # Public anon key of the Supabase project (GitHub -> Settings -> Secrets and variables -> Actions)
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_URL: https://qqaaekhozopgcyluxgkw.supabase.co
         run: |
+          if [ -z "${SUPABASE_ANON_KEY:-}" ] && ! grep -q '^SUPABASE_ANON_KEY=.\+' "$PROJECT_DIR/supabase.properties" 2>/dev/null; then
+            echo "::warning::SUPABASE_ANON_KEY is empty - Google sign-in will not work in this APK."
+          fi
           set -euo pipefail
           mkdir -p "$HOME/.android"
           cd "$PROJECT_DIR"
@@ -120,4 +127,5 @@ jobs:
             source/**/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 7
+
           
