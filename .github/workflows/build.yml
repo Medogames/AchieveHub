@@ -117,6 +117,43 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Publishes the APK + latest.json to the public Supabase bucket "updates" so installed apps can offer the update.
+      # Needs the GitHub secret SUPABASE_SERVICE_KEY (stays in GitHub, never inside the app). Skipped when it is not set.
+      - name: Publish update for installed apps
+        shell: bash
+        env:
+          SUPABASE_URL: https://qqaaekhozopgcyluxgkw.supabase.co
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_SERVICE_KEY:-}" ]; then
+            echo "::warning::SUPABASE_SERVICE_KEY is not set - the update was not published to installed apps."
+            exit 0
+          fi
+          GRADLE_FILE="$PROJECT_DIR/app/build.gradle.kts"
+          VCODE="$(grep -oP 'versionCode\s*=\s*\K[0-9]+' "$GRADLE_FILE" | head -n 1)"
+          VNAME="$(grep -oP 'versionName\s*=\s*"\K[^"]+' "$GRADLE_FILE" | head -n 1)"
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk/release" -type f -name '*.apk' -print -quit)"
+          NAME="AchieveHub-${VNAME}.apk"
+          echo "Publishing $NAME (versionCode $VCODE)"
+          curl -sS --fail -X POST "$SUPABASE_URL/storage/v1/object/updates/$NAME" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" -H "apikey: $SUPABASE_SERVICE_KEY" \
+            -H "x-upsert: true" -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"$APK" >/dev/null
+          NOTES_AR=""; NOTES_EN=""
+          [ -f notes_ar.txt ] && NOTES_AR="$(cat notes_ar.txt)"
+          [ -f notes_en.txt ] && NOTES_EN="$(cat notes_en.txt)"
+          [ -z "$NOTES_AR" ] && NOTES_AR="تحديث جديد من AchieveHub بتحسينات وإصلاحات."
+          [ -z "$NOTES_EN" ] && NOTES_EN="A new AchieveHub update with improvements and fixes."
+          jq -n --argjson vc "$VCODE" --arg vn "$VNAME" --arg apk "$SUPABASE_URL/storage/v1/object/public/updates/$NAME" \
+            --arg ar "$NOTES_AR" --arg en "$NOTES_EN" \
+            '{versionCode:$vc, versionName:$vn, apk:$apk, notes_ar:$ar, notes_en:$en}' > latest.json
+          curl -sS --fail -X POST "$SUPABASE_URL/storage/v1/object/updates/latest.json" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" -H "apikey: $SUPABASE_SERVICE_KEY" \
+            -H "x-upsert: true" -H "Content-Type: application/json" -H "cache-control: max-age=60" \
+            --data-binary @latest.json >/dev/null
+          echo "Published version $VNAME ($VCODE)"
+
       - name: Upload reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -127,5 +164,3 @@ jobs:
             source/**/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 7
-
-          
